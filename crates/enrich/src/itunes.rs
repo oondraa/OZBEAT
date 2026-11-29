@@ -10,7 +10,7 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use crate::http::{FetchError, Http, Policy, never_throttled};
-use crate::matching::{norm, same_artist, same_title};
+use crate::matching::{same_album, same_artist, same_title};
 
 const API: &str = "https://itunes.apple.com";
 
@@ -90,22 +90,23 @@ pub(crate) async fn cover(
         .filter(|i| i.wrapper_type == "track")
         .collect();
 
-    // Exact track first; otherwise any song from the same album has the same cover.
-    let by_title = songs.iter().find(|s| {
-        s.track_name
-            .as_deref()
-            .is_some_and(|t| same_title(t, title))
-    });
-    let by_album = || {
-        let album = norm(album?);
-        songs.iter().find(|s| {
+    // Any song from the album the player names has its cover. A song of the
+    // same name elsewhere is no good then: an album and a mixtape (or an
+    // edition) share names but not covers, and the player's own cover stays.
+    let album = album.map(str::trim).filter(|a| !a.is_empty());
+    let found = match album {
+        Some(album) => songs.iter().find(|s| {
             s.collection_name
                 .as_deref()
-                .is_some_and(|c| norm(c) == album)
-        })
+                .is_some_and(|c| same_album(c, album))
+        }),
+        None => songs.iter().find(|s| {
+            s.track_name
+                .as_deref()
+                .is_some_and(|t| same_title(t, title))
+        }),
     };
-    Ok(by_title
-        .or_else(by_album)
+    Ok(found
         .and_then(|s| s.artwork_url100.as_deref())
         .map(display_size))
 }

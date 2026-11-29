@@ -71,6 +71,12 @@ impl Control {
             }
             #[cfg(windows)]
             "smtc" => self.tx.send(Command::SystemVolume(louder)).is_ok(),
+            SourceId::WEB => {
+                let current = now_playing.and_then(|np| np.volume).unwrap_or(0.5);
+                let level = (current + if louder { STEP } else { -STEP }).clamp(0.0, 1.0);
+                crate::spotify::remote(crate::spotify::Cmd::Volume((level * 100.0).round() as u8));
+                true
+            }
             _ => false,
         }
     }
@@ -125,24 +131,28 @@ fn execute(command: Command) {
             "smtc" => {
                 mv_sources::smtc::toggle_play_pause(&source.instance).map_err(|e| e.to_string())
             }
+            SourceId::WEB => Ok(crate::spotify::remote(crate::spotify::Cmd::Toggle)),
             _ => Ok(()),
         },
         Command::Skip(source, forward) => match source.kind {
             "bluos" => mv_sources::bluos::skip(&source.instance, *forward),
             #[cfg(windows)]
             "smtc" => mv_sources::smtc::skip(&source.instance, *forward).map_err(|e| e.to_string()),
+            SourceId::WEB => Ok(crate::spotify::remote(if *forward { crate::spotify::Cmd::Next } else { crate::spotify::Cmd::Previous })),
             _ => Ok(()),
         },
         Command::Shuffle(source, on) => match source.kind {
             "bluos" => mv_sources::bluos::set_shuffle(&source.instance, *on),
             #[cfg(windows)]
             "smtc" => mv_sources::smtc::set_shuffle(&source.instance, *on).map_err(|e| e.to_string()),
+            SourceId::WEB => Ok(crate::spotify::remote(crate::spotify::Cmd::Shuffle(*on))),
             _ => Ok(()),
         },
         Command::Repeat(source, repeat) => match source.kind {
             "bluos" => mv_sources::bluos::set_repeat(&source.instance, *repeat),
             #[cfg(windows)]
             "smtc" => mv_sources::smtc::set_repeat(&source.instance, *repeat).map_err(|e| e.to_string()),
+            SourceId::WEB => Ok(crate::spotify::remote(crate::spotify::Cmd::Repeat(*repeat))),
             _ => Ok(()),
         },
         #[cfg(windows)]

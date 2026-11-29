@@ -288,6 +288,21 @@ impl Lyrics {
     /// share than the median: a rapper's line then sweeps at rap speed even
     /// right before a break.
     pub fn pace(&self) -> Option<f64> {
+        // Asked for every line of every frame, and it goes through the whole
+        // song: kept for the last lyrics asked about. They live on in an Arc
+        // while shown, so where their lines are names them.
+        type Key = (usize, usize, bool);
+        thread_local!(static LAST: std::cell::Cell<Option<(Key, Option<f64>)>> = const { std::cell::Cell::new(None) });
+        let key = (self.synced.as_ptr() as usize, self.synced.len(), self.estimated);
+        if let Some((k, pace)) = LAST.get() && k == key {
+            return pace;
+        }
+        let pace = self.measure_pace();
+        LAST.set(Some((key, pace)));
+        pace
+    }
+
+    fn measure_pace(&self) -> Option<f64> {
         /// The share of lines sung at least this fast.
         const QUANTILE: f64 = 0.35;
         let mut paces: Vec<f64> = self

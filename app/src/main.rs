@@ -17,6 +17,7 @@ mod modebar;
 mod pipeline;
 mod settings;
 mod setup;
+mod spotify;
 mod titlebar;
 mod transport;
 mod ui;
@@ -135,7 +136,39 @@ fn screensaver_mode(first: Option<&str>) -> Mode {
     }
 }
 
+/// The window has no console, so a panic message would vanish with the
+/// process. Append it, with a backtrace, to `%APPDATA%\OZBEAT\crash.log`.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = dirs::config_dir().map(|d| d.join("OZBEAT")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let thread = std::thread::current();
+            let entry = format!(
+                "--- {} v{} unix {secs}, thread {:?}\n{info}\n{}\n",
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+                thread.name().unwrap_or("?"),
+                std::backtrace::Backtrace::force_capture(),
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("crash.log"))
+            {
+                use std::io::Write;
+                let _ = f.write_all(entry.as_bytes());
+            }
+        }
+        default(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    log_panics();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = screensaver_mode(args.first().map(String::as_str));
     if mode == Mode::Preview {

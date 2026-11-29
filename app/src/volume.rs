@@ -270,6 +270,7 @@ mod tests {
             muted: false,
             shuffle: None,
             repeat: None,
+            radio: None,
         }
     }
 

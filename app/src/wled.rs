@@ -149,12 +149,10 @@ fn audio_sync_packet(levels: &Levels, beat: bool) -> [u8; 44] {
 /// The cover's vivid and average tones as the first segment's colors, at
 /// full brightness (the light's own brightness setting still applies).
 fn colors_json(palette: [[f32; 3]; 3]) -> serde_json::Value {
-    let full = |c: [f32; 3]| {
-        let max = c[0].max(c[1]).max(c[2]).max(0.01);
-        c.map(|v| ((v / max).clamp(0.0, 1.0) * 255.0).round() as u8)
-    };
     serde_json::json!({ "seg": [{ "col": [full(palette[0]), full(palette[1])] }] })
 }
+
+use crate::ui::full_brightness as full;
 
 #[cfg(test)]
 mod tests {

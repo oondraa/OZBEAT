@@ -126,7 +126,7 @@ impl Enricher {
             progress(so_far.clone());
         };
         let deezer = async {
-            let found = deezer::search(http, artist, title).await;
+            let found = deezer::search(http, artist, title, track.album.as_deref()).await;
             let Ok(Some(found)) = found else {
                 return (found, None);
             };
@@ -208,6 +208,16 @@ impl Enricher {
             Some(artist) => lrclib::lookup(&self.http, artist, &track.title, duration).await,
             None => Ok(None),
         }
+    }
+
+    /// Dohledá interpreta písničky, o které víme jen název; jen při přesné
+    /// shodě názvu (viz [`deezer::artist_for_title`]). Odpovědi Deezeru se
+    /// cachují na disku.
+    pub async fn identify(&self, title: &str) -> Result<Option<String>, FetchError> {
+        if title.trim().is_empty() {
+            return Ok(None);
+        }
+        deezer::artist_for_title(&self.http, title.trim()).await
     }
 
     /// Local path of a downloaded image (cached forever, fetched politely).

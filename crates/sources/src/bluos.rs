@@ -11,6 +11,7 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use mv_core::{NowPlaying, PlaybackState, Repeat, SourceEvent, SourceId, Track};
 
 use crate::EventSender;
+use crate::espdeck;
 
 const PORT: u16 = 11000;
 const LONG_POLL_SECS: u64 = 100;
@@ -20,6 +21,22 @@ const MDNS_SERVICE: &str = "_musc._tcp.local.";
 /// Polling this often until it ticks over pins the fraction down.
 const TICK_POLL: Duration = Duration::from_millis(50);
 const TICK_WAIT: Duration = Duration::from_millis(1300);
+/// Při ESPDeck rádiu se ptáme často: /Status hlásí jen stanici, co hraje
+/// doopravdy, víme jen z ESP (`/now`).
+const RADIO_POLL_SECS: u64 = 1;
+/// Tolik nepovedených dotazů na ESP po sobě přečkáme se starým stavem.
+const RADIO_MISSES: u32 = 5;
+
+/// ESPDeck, ze kterého přehrávač naposledy hrál rádio.
+struct EspRadio {
+    /// `ip:port` ESP.
+    host: String,
+    /// Poslední stanice, pro záložní poznání bez `streamUrl`.
+    station: String,
+    /// Hraje teď (podle posledního `/Status`) jeho rádio?
+    active: bool,
+    misses: u32,
+}
 
 /// Polls one player until the receiver goes away.
 pub fn spawn(host: String, tx: EventSender) {
@@ -64,6 +81,7 @@ async fn run(host: String, tx: EventSender) {
     let mut etag: Option<String> = None;
     let mut last: Option<NowPlaying> = None;
     let mut name: Option<String> = None;
+    let mut esp: Option<EspRadio> = None;
 
     loop {
         if name.is_none() {
@@ -77,7 +95,12 @@ async fn run(host: String, tx: EventSender) {
             }
         }
 
-        let mut url = format!("http://{host}:{PORT}/Status?timeout={LONG_POLL_SECS}");
+        let poll = if esp.as_ref().is_some_and(|e| e.active) {
+            RADIO_POLL_SECS
+        } else {
+            LONG_POLL_SECS
+        };
+        let mut url = format!("http://{host}:{PORT}/Status?timeout={poll}");
         if let Some(tag) = &etag {
             url.push_str("&etag=");
             url.push_str(tag);
@@ -101,26 +124,110 @@ async fn run(host: String, tx: EventSender) {
         };
 
         etag = status.etag;
-        if status.now_playing != last {
-            let event = match &status.now_playing {
+        let now_playing = with_espdeck(
+            &client,
+            &mut esp,
+            status.stream_url.as_deref(),
+            status.now_playing,
+            last.as_ref(),
+        )
+        .await;
+        let changed = match (&now_playing, &last) {
+            (Some(a), Some(b)) if a.radio.is_some() && b.radio.is_some() => {
+                !espdeck::same_moment(a, b)
+            }
+            _ => now_playing != last,
+        };
+        if changed {
+            let event = match &now_playing {
                 Some(np) => SourceEvent::Updated(id.clone(), np.clone()),
                 None => SourceEvent::Gone(id.clone()),
             };
             if tx.send(event).is_err() {
                 return;
             }
-            last = status.now_playing;
+            last = now_playing;
         }
 
         // Send the rough position right away, then the exact one once found.
+        // (ESPDeck rádio hlásí polohu v milisekundách samo.)
         if let Some(np) = &last
             && np.state == PlaybackState::Playing
+            && np.radio.is_none()
             && let Some(exact) = find_tick(&client, &host, name.as_deref(), np).await
         {
             if tx.send(SourceEvent::Updated(id.clone(), exact.clone())).is_err() {
                 return;
             }
             last = Some(exact);
+        }
+    }
+}
+
+/// Když přehrávač hraje stream ESPDeck rádia (`streamUrl` vede na
+/// `:8080/s<N>.mp3`), nahradí název stanice tím, co hraje doopravdy, podle
+/// `/now` na ESP. Bez `streamUrl` pozná rádio záložně podle názvu stanice
+/// u ESP, které už jednou hrálo. Ostatní streamy nechá, jak jsou.
+async fn with_espdeck(
+    client: &reqwest::Client,
+    esp: &mut Option<EspRadio>,
+    stream_url: Option<&str>,
+    np: Option<NowPlaying>,
+    last: Option<&NowPlaying>,
+) -> Option<NowPlaying> {
+    let from_url = stream_url.and_then(espdeck::stream_host);
+    let host = from_url.or_else(|| {
+        let e = esp.as_ref()?;
+        let title = &np.as_ref()?.track.title;
+        (stream_url.is_none() && !e.station.is_empty() && *title == e.station)
+            .then(|| e.host.clone())
+    });
+    let (Some(host), Some(np)) = (host, np.clone()) else {
+        if let Some(e) = esp {
+            e.active = false;
+        }
+        return np;
+    };
+    match espdeck::fetch_now(client, &host).await {
+        Ok(Some((now, at))) => {
+            *esp = Some(EspRadio {
+                host: host.clone(),
+                station: now.station.trim().to_owned(),
+                active: true,
+                misses: 0,
+            });
+            Some(espdeck::apply(np, &now, &host, at))
+        }
+        // Rádio na ESP neběží: obyčejný stream.
+        Ok(None) => {
+            if let Some(e) = esp {
+                e.active = false;
+            }
+            Some(np)
+        }
+        Err(e) => {
+            let entry = esp.get_or_insert_with(|| EspRadio {
+                host: host.clone(),
+                station: String::new(),
+                active: true,
+                misses: 0,
+            });
+            entry.active = true;
+            entry.misses += 1;
+            if entry.misses == 1 || entry.misses == RADIO_MISSES + 1 {
+                eprintln!("espdeck {host}: {e}");
+            }
+            // Krátký výpadek přečkáme se starou písničkou, jen stav bereme nový.
+            match last.filter(|l| l.radio.is_some() && entry.misses <= RADIO_MISSES) {
+                Some(prev) => Some(NowPlaying {
+                    state: np.state,
+                    volume: np.volume,
+                    muted: np.muted,
+                    device: np.device,
+                    ..prev.clone()
+                }),
+                None => Some(np),
+            }
         }
     }
 }
@@ -246,6 +353,8 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<String, String> {
 #[derive(Debug)]
 struct Status {
     etag: Option<String>,
+    /// Adresa streamu, který přehrávač hraje (internetová rádia apod.).
+    stream_url: Option<String>,
     now_playing: Option<NowPlaying>,
 }
 
@@ -277,6 +386,7 @@ fn parse_status(
     let Some(title) = field("name").or_else(|| field("title1")) else {
         return Ok(Status {
             etag,
+            stream_url: None,
             now_playing: None,
         });
     };
@@ -299,6 +409,7 @@ fn parse_status(
 
     Ok(Status {
         etag,
+        stream_url: field("streamUrl"),
         now_playing: Some(NowPlaying {
             track: Track {
                 title,
@@ -324,6 +435,7 @@ fn parse_status(
                 _ => Repeat::Off,
             }),
             muted: field("mute").as_deref() == Some("1"),
+            radio: None,
         }),
     })
 }

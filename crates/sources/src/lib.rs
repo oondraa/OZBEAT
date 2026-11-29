@@ -2,6 +2,7 @@
 //! [`mv_core::SourceEvent`]s through an [`EventSender`].
 
 pub mod bluos;
+mod espdeck;
 #[cfg(windows)]
 pub mod smtc;
 

@@ -15,6 +15,7 @@ use crate::anim::{ease_in_cubic, ease_out_cubic, glow, remap, spring};
 use crate::glass;
 use crate::icons;
 use crate::settings::{AudioMode, ClipScreen, Settings, SharedSettings};
+use crate::spotify::{Cmd as SpotifyCmd, Spotify, Status as SpotifyStatus};
 use crate::update::{self, SharedUpdate, Status};
 
 /// The dot in the OZBEAT logo.
@@ -42,6 +43,7 @@ const MOTION: (char, Color32) = ('\u{e2de}', Color32::from_rgb(0xFF, 0x9F, 0x2E)
 const LYRICS: (char, Color32) = ('\u{e16c}', BRAND_BLUE);
 const CLIPS: (char, Color32) = ('\u{e4da}', Color32::from_rgb(0xFF, 0x45, 0x45));
 const LIGHT: (char, Color32) = ('\u{e2dc}', Color32::from_rgb(0xF5, 0xC5, 0x18));
+const SPOTIFY: (char, Color32) = ('\u{e340}', Color32::from_rgb(0x1E, 0xB9, 0x54));
 const CONTROL: (char, Color32) = ('\u{e298}', Color32::from_rgb(0x2E, 0xC4, 0xD6));
 const UPDATE: (char, Color32) = ('\u{e6a2}', Color32::from_rgb(0x2F, 0xC2, 0x7A));
 
@@ -73,6 +75,7 @@ pub fn show(
     devices: &[Device],
     audio: Option<&Capture>,
     update: Option<&SharedUpdate>,
+    spotify: Option<&Spotify>,
 ) -> bool {
     let before = settings.lock().unwrap().clone();
     let mut s = before.clone();
@@ -155,6 +158,9 @@ pub fn show(
                             if first_run {
                                 lyrics_modes(ui, &mut s, &reveal);
                                 clips(ui, &mut s, &reveal);
+                            }
+                            if let Some(spotify) = spotify {
+                                spotify_section(ui, &mut s, spotify, &reveal);
                             }
                             light(ui, &mut s, &reveal);
                             moving(ui, &mut s, &reveal);
@@ -404,7 +410,9 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, choices: &[(
                 }
             });
             if let Some(at) = choices.iter().position(|(c, _)| c == value) {
-                let id = ui.id().with("segmented-thumb");
+                // Its own per row of choices: two rows sharing it would
+                // glide each other's thumbs around.
+                let id = ui.id().with(("segmented-thumb", choices.first().map(|c| c.1)));
                 let ctx = ui.ctx();
                 let left = ctx.animate_value_with_time(id.with(0), rects[at].left(), 0.22);
                 let right = ctx.animate_value_with_time(id.with(1), rects[at].right(), 0.22);
@@ -619,6 +627,82 @@ fn clips(ui: &mut egui::Ui, s: &mut Settings, reveal: &dyn Fn(usize) -> f32) {
 
 }
 
+/// The user's own Spotify app, for the library style.
+fn spotify_section(ui: &mut egui::Ui, s: &mut Settings, spotify: &Spotify, reveal: &dyn Fn(usize) -> f32) {
+    block(ui, reveal(5), |ui| {
+        card(ui, |ui| {
+            heading(
+                ui,
+                SPOTIFY,
+                "Spotify",
+                "Knihovna (Ctrl+B) a přehrávací lišta: alba, hledání a zařízení. Stačí vlastní appka.",
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut s.spotify_client_id)
+                    .hint_text("Client ID")
+                    .margin(egui::Margin::symmetric(10, 8))
+                    .desired_width(280.0),
+            );
+            if s.spotify_client_id.trim().is_empty() {
+                hint(
+                    ui,
+                    &format!(
+                        "Na developer.spotify.com/dashboard vytvoř appku (Web API), \
+                         jako Redirect URI dej {} a zkopíruj sem její Client ID.",
+                        crate::spotify::REDIRECT
+                    ),
+                );
+                if ui.link("Otevřít Spotify dashboard").clicked() {
+                    crate::spotify::open_url("https://developer.spotify.com/dashboard");
+                }
+                return;
+            }
+            match spotify.status() {
+                SpotifyStatus::Ready => {
+                    hint(ui, "Propojeno.");
+                    if ui.button("Odhlásit").clicked() {
+                        spotify.send(SpotifyCmd::Logout);
+                    }
+                    library_prefs(ui, s);
+                }
+                SpotifyStatus::Waiting => hint(ui, "Dokonči přihlášení v prohlížeči…"),
+                status => {
+                    if let SpotifyStatus::Failed(e) = status {
+                        hint(ui, &e);
+                    }
+                    if ui.add(primary("Přihlásit")).clicked() {
+                        spotify.send(SpotifyCmd::Login);
+                    }
+                    hint(ui, &format!("Redirect URI appky musí být {}", crate::spotify::REDIRECT));
+                }
+            }
+        });
+    });
+}
+
+/// How the library looks and behaves.
+fn library_prefs(ui: &mut egui::Ui, s: &mut Settings) {
+    use crate::settings::Size;
+    ui.add_space(10.0);
+    ui.label(RichText::new("Knihovna").strong().color(Color32::WHITE));
+    ui.add_space(4.0);
+    switch(ui, &mut s.library_on_start, "Otevřít po spuštění", Some("Aplikace naběhne rovnou na domovskou stránku."));
+    ui.add_space(6.0);
+    ui.label(RichText::new("Velikost ovládání").color(QUIET));
+    segmented(ui, &mut s.library_scale, &[(Size::Small, "Menší"), (Size::Normal, "Normální"), (Size::Large, "Větší")]);
+    ui.add_space(6.0);
+    ui.label(RichText::new("Velikost karet").color(QUIET));
+    segmented(ui, &mut s.library_cards, &[(Size::Small, "Malé"), (Size::Normal, "Střední"), (Size::Large, "Velké")]);
+    ui.add_space(6.0);
+    switch(ui, &mut s.compact_lists, "Kompaktní seznamy", Some("Nižší řádky skladeb, víc jich je vidět naráz."));
+    switch(ui, &mut s.artist_carousel, "Alba interpreta jako karusel", Some("Vypnuté: v mřížce jako všechno ostatní."));
+    ui.add_space(6.0);
+    ui.label(RichText::new("Hlasitost na konci posuvníku").color(QUIET));
+    ui.add(egui::Slider::new(&mut s.volume_max, 10..=100).suffix(" %"));
+    hint(ui, "U hlasitého repráku stáhni třeba na 40 %: celý posuvník pak pokryje použitelný rozsah. Kolečko myši nad lištou mění hlasitost po 1 % (Shift po 5 %).");
+    hint(ui, "Pořadí playlistů změníš v knihovně: Playlisty → Seřadit, pak přetahuj.");
+}
+
 /// The WLED light, on the settings panel.
 fn light(ui: &mut egui::Ui, s: &mut Settings, reveal: &dyn Fn(usize) -> f32) {
     block(ui, reveal(5), |ui| {
@@ -700,6 +784,7 @@ fn describe(device: &Device) -> String {
     let kind = match device.id.kind {
         "bluos" => "Bluesound",
         "smtc" => "tento počítač",
+        mv_core::SourceId::WEB => "Spotify (účet)",
         other => other,
     };
     let state = match &device.now_playing {

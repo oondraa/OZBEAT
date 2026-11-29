@@ -139,6 +139,12 @@ pub fn set_flat(ctx: &egui::Context, color: Option<Color32>) {
     });
 }
 
+/// What the glass in this window stands on now (see [`set_flat`]).
+pub fn flat(ctx: &egui::Context) -> Option<Color32> {
+    let id = flat_id(ctx.viewport_id().0.value());
+    ctx.data(|d| d.get_temp::<Color32>(id))
+}
+
 fn flat_id(key: u64) -> egui::Id {
     egui::Id::new(("ozbeat-glass-flat", key))
 }

@@ -25,7 +25,7 @@ pub enum LyricsStyle {
     /// One word at a time, stacking up as each is sung. Settings saved with
     /// the whole-lines style, since dropped, come back as this.
     #[default]
-    #[serde(alias = "lines")]
+    #[serde(alias = "lines", alias = "wallpaper", alias = "library")]
     Words,
     /// Lines around a turning drum, in perspective, lit word by word.
     Drum,
@@ -48,6 +48,8 @@ pub enum LyricsStyle {
     Crt,
     /// The CRT kept black, its words in the colors the live lyrics give them.
     CrtColor,
+    /// The red CRT, its red swapped for the color the WLED light is showing.
+    CrtLed,
     /// A black silhouette dancing on neon, the words huge across it.
     Dance,
     /// The line on the backlit screen of a little pocket player.
@@ -82,6 +84,16 @@ pub enum ClipScreen {
     Both,
 }
 
+/// A size of three, for the library's controls and cards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Size {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -108,6 +120,25 @@ pub struct Settings {
     /// Per song (see [`Settings::lyrics_offset`]), how many milliseconds
     /// earlier its lyrics run than their timing says. Set with Alt+Left/Right.
     pub lyrics_offsets: BTreeMap<String, i32>,
+    /// The Client ID of the user's own app on developer.spotify.com, for
+    /// the library and the player bar; empty = not connected.
+    pub spotify_client_id: String,
+    /// The library opens with the app (its home page).
+    pub library_on_start: bool,
+    /// How big the library's buttons, text and the player bar are.
+    pub library_scale: Size,
+    /// How big the cards in the library's grids are (large: about three
+    /// in a row).
+    pub library_cards: Size,
+    /// Lower song rows, more of them in sight.
+    pub compact_lists: bool,
+    /// The artist's albums on the turning carousel, else in a grid.
+    pub artist_carousel: bool,
+    /// The volume at the far end of the bar's slider, in percent: for a
+    /// loud speaker the slider then spans what's usable.
+    pub volume_max: u8,
+    /// The playlists in the user's order, by uri.
+    pub playlist_order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -125,6 +156,14 @@ impl Default for Settings {
             playback_keys: true,
             overlay: false,
             lyrics_offsets: BTreeMap::new(),
+            spotify_client_id: String::new(),
+            library_on_start: true,
+            library_scale: Size::Normal,
+            library_cards: Size::Large,
+            compact_lists: false,
+            artist_carousel: true,
+            volume_max: 100,
+            playlist_order: Vec::new(),
         }
     }
 }

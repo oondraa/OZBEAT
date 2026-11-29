@@ -33,8 +33,10 @@ use crate::control::Control;
 use crate::icons;
 use crate::volume::VolumeHud;
 
+mod library;
 mod live;
 mod screen;
+pub(crate) use screen::full_brightness;
 mod typing;
 
 /// How long the lyrics take to scroll to the next line.
@@ -51,6 +53,9 @@ const MIRROR_OPEN: Duration = Duration::from_millis(1000);
 const MIRROR_CLOSE: Duration = Duration::from_millis(800);
 /// Frames the second window draws before it is shown and the transition starts.
 const MIRROR_READY: u32 = 3;
+/// Frames after it is shown before the transition starts: showing a window
+/// stalls a frame, which would otherwise be a jump in the animation.
+const MIRROR_SETTLE: u32 = 2;
 /// Clicking the lyrics: they grow to fill the window, and shrink back.
 const FOCUS_OPEN: Duration = Duration::from_millis(550);
 const FOCUS_CLOSE: Duration = Duration::from_millis(400);
@@ -96,6 +101,8 @@ const REGULAR_FONTS: &[&str] = &[
 struct Textures {
     cover: Option<TextureHandle>,
     photo: Option<TextureHandle>,
+    /// Logo stanice ESPDeck rádia.
+    logo: Option<TextureHandle>,
 }
 
 /// Art on screen together with its uploaded textures.
@@ -242,6 +249,11 @@ pub struct VisualApp {
     overlay_rect: Option<(Pos2, Vec2)>,
     /// The share card being drawn (Ctrl+K).
     card: Option<std::sync::mpsc::Receiver<card::Made>>,
+    /// Spotify's Web API, for the library style, and the Client ID it was
+    /// last given.
+    spotify: crate::spotify::Spotify,
+    spotify_client: String,
+    library: library::Library,
 }
 
 /// The windows that take keys and clicks.
@@ -317,6 +329,8 @@ impl VisualApp {
             background::init(render_state);
             crate::glass::init(render_state);
         }
+        let spotify_client = settings.lock().unwrap().spotify_client_id.clone();
+        let library_open = settings.lock().unwrap().library_on_start && !spotify_client.trim().is_empty();
         let settings_open = match mode {
             Mode::Configure => true,
             // Nobody is at the keyboard to go through the setup.
@@ -394,6 +408,9 @@ impl VisualApp {
             overlay_ready: false,
             overlay_rect: None,
             card: None,
+            spotify: crate::spotify::Spotify::new(&spotify_client),
+            spotify_client,
+            library: library::Library::opened(library_open),
         }
     }
 
@@ -458,6 +475,7 @@ impl VisualApp {
             textures: Textures {
                 cover: upload("cover", &art.cover),
                 photo: upload("photo", &art.photo),
+                logo: upload("logo", &art.logo),
             },
         };
         // From a picture: it stays under the new one. From nothing: whatever
@@ -485,6 +503,8 @@ impl eframe::App for VisualApp {
         let ctx = ui.ctx().clone();
         self.toggle_overlay_on_key();
         self.finish_card();
+        self.follow_spotify_client();
+        self.library.wake(&ctx);
         let overlay = self.mode == Mode::Window && self.settings.lock().unwrap().overlay;
         self.set_overlay(&ctx, overlay);
         if overlay {
@@ -520,10 +540,12 @@ impl eframe::App for VisualApp {
         self.announce_update();
 
         let frame = self.prepare_frame(&ctx);
+        let title = frame.now_playing.as_ref().map(|np| np.track.title.clone()).unwrap_or_default();
+        self.library.poll(&self.spotify, &title);
         // Creating the second window stalls a few frames; start once it is up,
         // so the animation doesn't jump ahead meanwhile.
         self.mirror_anim
-            .set(self.mirror_on && self.mirror_frames >= MIRROR_READY);
+            .set(self.mirror_on && self.mirror_frames >= MIRROR_READY + MIRROR_SETTLE);
         let mirror = self.mirror_anim.progress();
         if !self.mirror_on && mirror == 0.0 {
             self.mirror = None;
@@ -549,7 +571,8 @@ impl eframe::App for VisualApp {
         // Behind the glass panel only the soft background shows: the sharp
         // cover, titles and lyrics fade back, so the pane reads as frosted.
         ui.scope(|ui| {
-            ui.multiply_opacity(1.0 - 0.95 * ease_out_cubic(panel));
+            let covered = ease_out_cubic(panel).max(self.library.covering());
+            ui.multiply_opacity(1.0 - 0.95 * covered);
             let content = Content::Main {
                 split,
                 leaving,
@@ -805,6 +828,7 @@ impl VisualApp {
             LyricsStyle::Neon => screen::draw_neon(&painter, &scene),
             LyricsStyle::Crt => screen::draw_crt(&painter, &scene),
             LyricsStyle::CrtColor => screen::draw_crt_color(&painter, &scene),
+            LyricsStyle::CrtLed => screen::draw_crt_led(&painter, &scene),
             LyricsStyle::Dance => screen::draw_dance(&painter, &scene),
             LyricsStyle::Pocket => screen::draw_pocket(&painter, &scene),
             LyricsStyle::Giant => screen::draw_giant(&painter, &scene),
@@ -829,13 +853,74 @@ impl VisualApp {
         true
     }
 
+    /// The library and the player bar (see [`library`]), over whatever the
+    /// style drew. The bar stands in for the playback buttons once Spotify
+    /// is connected; the library shows while it's open.
+    fn draw_library(&mut self, ui: &mut egui::Ui, f: &FrameData, bar: bool) {
+        let np = f.now_playing.clone().filter(|_| !f.idle).unwrap_or_else(nothing_playing);
+        let cover = self
+            .art
+            .layers(|t| t.cover.as_ref())
+            .into_iter()
+            .flatten()
+            .last()
+            .map(|(t, _)| t.id());
+        let prefs = {
+            use crate::settings::Size;
+            let s = self.settings.lock().unwrap();
+            library::Prefs {
+                scale: match s.library_scale {
+                    Size::Small => 0.88,
+                    Size::Normal => 1.0,
+                    Size::Large => 1.15,
+                },
+                card: match s.library_cards {
+                    Size::Small => 120.0,
+                    Size::Normal => 150.0,
+                    Size::Large => 190.0,
+                },
+                compact: s.compact_lists,
+                carousel: s.artist_carousel,
+                volume_max: s.volume_max,
+                order: s.playlist_order.clone(),
+            }
+        };
+        let view = library::View {
+            rect: ui.max_rect(),
+            np: &np,
+            cover,
+            song_position: f.position,
+            accent: color(f.palette[0]),
+            prefs: &prefs,
+        };
+        if let Some(action) = self.library.draw(ui, &view, &self.spotify, bar) {
+            self.player_action(action, &np);
+        }
+        if let Some(order) = self.library.take_order() {
+            let mut s = self.settings.lock().unwrap();
+            s.playlist_order = order;
+            s.save();
+        }
+    }
+
+    /// Hands a changed Client ID from the settings to Spotify.
+    fn follow_spotify_client(&mut self) {
+        let id = self.settings.lock().unwrap().spotify_client_id.trim().to_owned();
+        if id != self.spotify_client {
+            self.spotify_client = id.clone();
+            self.spotify.send(crate::spotify::Cmd::SetClient(id));
+        }
+    }
+
     /// Whether the mouse is on the player style's buttons, so a click there
     /// doesn't also count for what lies under them.
     fn over_screen_buttons(&self, ctx: &egui::Context) -> bool {
-        self.settings.lock().unwrap().lyrics == LyricsStyle::Player
-            && ctx
-                .input(|i| i.pointer.interact_pos())
-                .is_some_and(|p| self.screen_buttons.iter().any(|r| r.contains(p)))
+        let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else {
+            return false;
+        };
+        self.library.under(p)
+            || (self.settings.lock().unwrap().lyrics == LyricsStyle::Player
+                && self.screen_buttons.iter().any(|r| r.contains(p)))
     }
 
     /// A button of the player style pressed: shuffle and repeat go to the
@@ -959,6 +1044,7 @@ impl VisualApp {
         ));
 
         let Some(np) = f.now_playing.as_ref().filter(|_| !f.idle) else {
+            crate::glass::set_flat(ui.ctx(), None);
             draw_idle(&painter, rect, f.time);
             return;
         };
@@ -972,6 +1058,10 @@ impl VisualApp {
                 LyricsStyle::Flip => Color32::from_gray(120),
                 LyricsStyle::Giant => Color32::from_gray(200),
                 LyricsStyle::Crt => Color32::from_rgb(70, 8, 12),
+                LyricsStyle::CrtLed => {
+                    let [r, g, b] = screen::full_brightness(f.palette[0]);
+                    Color32::from_rgb(r, g, b).gamma_multiply(0.3).to_opaque()
+                }
                 LyricsStyle::Dance => Color32::from_rgb(120, 40, 40),
                 _ => Color32::from_gray(12),
             };
@@ -1188,6 +1278,9 @@ impl VisualApp {
             self.close_settings();
             return;
         }
+        if escape && self.library.escape(ctx) {
+            return;
+        }
         if escape && self.lyrics_focus {
             self.lyrics_focus = false;
             self.lyrics_dismissed = true;
@@ -1212,8 +1305,9 @@ impl VisualApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, screen: Screen) -> bool {
         // Tab and the arrows in a text field are the field's.
         let typing = ctx.egui_wants_keyboard_input();
-        let picking = self.mode_bar_on == Some(screen);
-        let (settings_key, modes_key, mirror_key, style_key, card_key, escape) = ctx.input_mut(|i| {
+        // The open library turns its carousel with the arrows.
+        let picking = self.mode_bar_on == Some(screen) || (screen == Screen::Main && self.library.takes_keys());
+        let (settings_key, modes_key, mirror_key, style_key, card_key, library_key, escape) = ctx.input_mut(|i| {
             let plain = |i: &mut egui::InputState, key| !typing && i.consume_key(egui::Modifiers::NONE, key);
             // Plain left and right step through the styles; the grid takes them while it's up.
             let step = if picking {
@@ -1227,11 +1321,20 @@ impl VisualApp {
                 i.modifiers.command && i.key_pressed(egui::Key::D),
                 if i.modifiers.command && i.key_pressed(egui::Key::L) { 1 } else { step },
                 i.modifiers.command && i.key_pressed(egui::Key::K),
+                i.modifiers.command && i.key_pressed(egui::Key::B),
                 i.key_pressed(egui::Key::Escape),
             )
         });
         if card_key {
             self.share_card();
+        }
+        // Ctrl+B: the library, in the main window, over the panels.
+        if library_key && self.mode == Mode::Window {
+            self.mode_bar_on = None;
+            if self.settings_open {
+                self.close_settings();
+            }
+            self.library.toggle(ctx);
         }
         if style_key != 0 {
             let style = {
@@ -1252,6 +1355,7 @@ impl VisualApp {
                 LyricsStyle::Neon => "Neon za sklem",
                 LyricsStyle::Crt => "CRT",
                 LyricsStyle::CrtColor => "CRT v barvách",
+                LyricsStyle::CrtLed => "CRT v barvě světla",
                 LyricsStyle::Dance => "Tančící siluety",
                 LyricsStyle::Pocket => "Texty na empétrojce",
                 LyricsStyle::Giant => "Obří slova",
@@ -1485,6 +1589,7 @@ impl VisualApp {
         if self.settings_open && self.settings_screen == screen {
             self.close_settings();
         }
+        self.library.close();
         self.mode_bar_on = Some(screen);
     }
 
@@ -1793,12 +1898,19 @@ impl VisualApp {
 
     /// What goes over the visuals in `screen`'s window: the settings panel
     /// (`panel` open), or else the volume hint, and the playback buttons.
-    fn draw_overlays(&mut self, ui: &egui::Ui, screen: Screen, f: &FrameData, panel: f32) {
+    fn draw_overlays(&mut self, ui: &mut egui::Ui, screen: Screen, f: &FrameData, panel: f32) {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         let accent = color(f.palette[0]);
         let bar_open = self.mode_bar_on == Some(screen) && panel == 0.0;
+        // Connected to Spotify, its bar stands in for the buttons (in the
+        // main window; the second screen keeps its own).
+        let spotify_bar = self.mode == Mode::Window
+            && screen == Screen::Main
+            && self.spotify.status() == crate::spotify::Status::Ready
+            && self.settings.lock().unwrap().buttons;
         let buttons = self.mode == Mode::Window
+            && !spotify_bar
             && !f.idle
             && panel == 0.0
             && !bar_open
@@ -1833,9 +1945,21 @@ impl VisualApp {
             Screen::Mirror => &mut self.mirror_transport,
         };
         let press = transport.show(&ctx, rect, accent, paused, buttons);
+        let resting = if screen == Screen::Main && (spotify_bar || self.library.open) {
+            self.library.resting()
+        } else {
+            transport.resting(&ctx)
+        };
+        if screen == Screen::Main {
+            if self.mode == Mode::Window && panel == 0.0 && !bar_open {
+                self.draw_library(ui, f, spotify_bar);
+            } else {
+                self.library.hide();
+            }
+        }
         // A still mouse over the visuals hides with the buttons; any move
         // brings both back.
-        if self.mode == Mode::Window && panel == 0.0 && !bar_open && transport.resting(&ctx) {
+        if self.mode == Mode::Window && panel == 0.0 && !bar_open && resting {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         if let Some(press) = press {
@@ -1861,6 +1985,7 @@ impl VisualApp {
                 &f.devices,
                 f.audio.as_ref(),
                 self.update.as_ref(),
+                Some(&self.spotify),
             );
             if !keep_open && self.settings_open {
                 self.close_settings();
@@ -2084,7 +2209,25 @@ impl VisualApp {
         }
         let album_size = layout.title_size * 0.3;
         let album_color = Color32::from_white_alpha(130);
-        let album = painter.layout(album, regular(album_size), album_color, layout.text_width);
+        // ESPDeck rádio: v řádku alba je stanice, před ní decentně její logo
+        // (u herní hudby je stanice v řádku interpreta a logo je obal).
+        let logos = if np.radio.as_ref().is_some_and(|r| !r.game_music) {
+            self.art.layers(|t| t.logo.as_ref())
+        } else {
+            [None, None]
+        };
+        let logo_size = album_size * 1.5;
+        let album_indent = if logos.iter().any(Option::is_some) {
+            logo_size + album_size * 0.4
+        } else {
+            0.0
+        };
+        let album = painter.layout(
+            album,
+            regular(album_size),
+            album_color,
+            layout.text_width - album_indent,
+        );
         // The pause sign is drawn, not taken from the font: the font's ⏸
         // is a clumsy glyph that sits off the text's baseline.
         let paused_label = paused.then(|| {
@@ -2133,7 +2276,17 @@ impl VisualApp {
             Color32::WHITE,
         );
         y += artist_row + gap * 0.6;
-        let album_pos = Pos2::new(layout.text_left, y);
+        let album_pos = Pos2::new(layout.text_left + album_indent, y);
+        let first_row = album.rows.first().map_or(album_size, |r| r.rect().height());
+        for (logo, alpha) in logos.into_iter().flatten() {
+            let rect = Rect::from_min_size(
+                Pos2::new(layout.text_left, y + (first_row - logo_size) / 2.0),
+                Vec2::splat(logo_size),
+            );
+            egui::Image::from_texture(SizedTexture::from_handle(logo))
+                .tint(Color32::WHITE.gamma_multiply(alpha * 0.75))
+                .paint_at(ui, rect);
+        }
         if let Some(label) = paused_label {
             // Right after the album, on its last line.
             let row = album
@@ -2278,6 +2431,24 @@ fn draw_caption(painter: &egui::Painter, rect: Rect, np: &NowPlaying) {
     }
 }
 
+/// Nothing reported by a local player, for the library while Spotify
+/// plays elsewhere.
+fn nothing_playing() -> NowPlaying {
+    NowPlaying {
+        track: mv_core::Track::default(),
+        state: PlaybackState::Stopped,
+        duration: None,
+        position: None,
+        position_at: std::time::SystemTime::UNIX_EPOCH,
+        device: None,
+        volume: None,
+        muted: false,
+        shuffle: None,
+        repeat: None,
+        radio: None,
+    }
+}
+
 /// Shown when nothing plays: a gently breathing hint instead of an empty window.
 fn draw_idle(painter: &egui::Painter, rect: Rect, time: f32) {
     let breath = 0.5 + 0.5 * (time * 0.8).sin();
@@ -2396,7 +2567,7 @@ fn draw_lyrics_shade(
         (Some(_), LyricsStyle::Live) => live::reach(size),
         (Some(_), LyricsStyle::Typing | LyricsStyle::Flip) => size * 2.6,
         (Some(_), LyricsStyle::Block) => size * 1.6,
-        (Some(_), LyricsStyle::Neon | LyricsStyle::Crt | LyricsStyle::CrtColor | LyricsStyle::Dance | LyricsStyle::Pocket | LyricsStyle::Giant | LyricsStyle::Disc | LyricsStyle::Player) => size * 1.6,
+        (Some(_), LyricsStyle::Neon | LyricsStyle::Crt | LyricsStyle::CrtColor | LyricsStyle::CrtLed | LyricsStyle::Dance | LyricsStyle::Pocket | LyricsStyle::Giant | LyricsStyle::Disc | LyricsStyle::Player) => size * 1.6,
     };
     draw_band(painter, rect, center_y, reach, 175.0 * video);
 }
@@ -2433,7 +2604,7 @@ fn draw_timed_lyrics(
         LyricsStyle::Typing => typing::draw_typing(painter, rect, lyrics, position, center_y, size, page, video, false),
         LyricsStyle::Flip => typing::draw_typing(painter, rect, lyrics, position, center_y, size, page, video, true),
         // The whole-screen pictures need the screen; over the desktop they're a block.
-        LyricsStyle::Block | LyricsStyle::Neon | LyricsStyle::Crt | LyricsStyle::CrtColor | LyricsStyle::Dance | LyricsStyle::Pocket | LyricsStyle::Giant | LyricsStyle::Disc | LyricsStyle::Player => {
+        LyricsStyle::Block | LyricsStyle::Neon | LyricsStyle::Crt | LyricsStyle::CrtColor | LyricsStyle::CrtLed | LyricsStyle::Dance | LyricsStyle::Pocket | LyricsStyle::Giant | LyricsStyle::Disc | LyricsStyle::Player => {
             typing::draw_block(painter, rect, lyrics, position, center_y, size, page, video)
         }
     }
@@ -3716,6 +3887,7 @@ mod tests {
             muted: false,
             shuffle: None,
             repeat: None,
+            radio: None,
         };
         let ctx = egui::Context::default();
         install_fonts(&ctx);
@@ -3746,7 +3918,8 @@ mod tests {
                     song_position: Some(Duration::from_secs_f64(at + 60.0)),
                     np: &np,
                     time: at as f32,
-                    palette: [vivid, [0.3, 0.3, 0.5], [0.1, 0.1, 0.1]],
+                    // The light's color stands out from the red CRT beside it.
+                    palette: if style == LyricsStyle::CrtLed { [[0.3, 0.42, 1.0], [0.3, 0.3, 0.5], [0.1, 0.1, 0.1]] } else { [vivid, [0.3, 0.3, 0.5], [0.1, 0.1, 0.1]] },
                     beat: 0.5,
                     cover: None,
                     clip: None,
@@ -3781,6 +3954,7 @@ mod tests {
                     LyricsStyle::Neon => screen::draw_neon(&painter, &scene),
                     LyricsStyle::Crt => screen::draw_crt(&painter, &scene),
                     LyricsStyle::CrtColor => screen::draw_crt_color(&painter, &scene),
+                    LyricsStyle::CrtLed => screen::draw_crt_led(&painter, &scene),
                     LyricsStyle::Dance => screen::draw_dance(&painter, &scene),
                     LyricsStyle::Pocket => screen::draw_pocket(&painter, &scene),
                     LyricsStyle::Giant => screen::draw_giant(&painter, &scene),
@@ -3847,6 +4021,7 @@ mod tests {
             muted: false,
             shuffle: Some(true),
             repeat: Some(mv_core::Repeat::One),
+            radio: None,
         };
         let ctx = egui::Context::default();
         install_fonts(&ctx);
@@ -3856,7 +4031,7 @@ mod tests {
             ..Default::default()
         };
         let mut atlas = Atlas::default();
-        let styles = ["neon", "crt", "crtcolor", "dance", "pocket", "giant", "disc", "player"];
+        let styles = ["neon", "crt", "crtcolor", "crtled", "dance", "pocket", "giant", "disc", "player"];
         for (n, (style, at)) in styles
             .into_iter()
             .flat_map(|style| [7.5, 9.5, 11.5, 15.0].map(|at| (style, at)))
@@ -3883,6 +4058,7 @@ mod tests {
                     "neon" => screen::draw_neon(&painter, &scene),
                     "crt" => screen::draw_crt(&painter, &scene),
                     "crtcolor" => screen::draw_crt_color(&painter, &scene),
+                    "crtled" => screen::draw_crt_led(&painter, &scene),
                     "dance" => screen::draw_dance(&painter, &scene),
                     "pocket" => screen::draw_pocket(&painter, &scene),
                     "giant" => screen::draw_giant(&painter, &scene),
@@ -4000,6 +4176,7 @@ mod tests {
             muted: false,
             shuffle: None,
             repeat: None,
+            radio: None,
         };
         let devices = [
             Device {
@@ -4047,7 +4224,7 @@ mod tests {
                     mesh
                 }));
                 painter.rect_filled(rect, 0.0, Color32::from_black_alpha(70));
-                setup::show(ui.ctx(), 1.0, true, &settings, panel, false, &devices, None, None);
+                setup::show(ui.ctx(), 1.0, true, &settings, panel, false, &devices, None, None, None);
             });
             for (id, delta) in &output.textures_delta.set {
                 atlas.apply(*id, delta);

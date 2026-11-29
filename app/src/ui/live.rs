@@ -20,6 +20,7 @@ use super::{BOLD, HEAVY, REGULAR, lerp_color, word_colors, wobble};
 use crate::anim::{ease_in_cubic, ease_out_cubic, remap, spring};
 use crate::icons;
 
+#[path = "live/looks.rs"] // spelled out for the Android build, which includes this file by path
 pub(super) mod looks;
 use looks::{Fill, Look};
 

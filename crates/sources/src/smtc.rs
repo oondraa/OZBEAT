@@ -193,6 +193,7 @@ fn read_session(
         muted: false,
         shuffle,
         repeat,
+        radio: None,
     }))
 }
 

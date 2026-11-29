@@ -25,6 +25,9 @@ const LYRICS_RETRY: Duration = Duration::from_secs(45);
 const VIDEO_MIN_PLAYED: Duration = Duration::from_secs(20);
 /// After a capture fails to open (no mic, permission denied), wait before retrying.
 const AUDIO_RETRY: Duration = Duration::from_secs(30);
+/// Když se interpreta písničky z ESPDeck rádia nepovedlo dohledat (offline),
+/// zkusí se to znovu až po této době.
+const IDENTIFY_RETRY: Duration = Duration::from_secs(60);
 
 pub struct Options {
     pub bluos_hosts: Vec<String>,
@@ -50,6 +53,16 @@ pub struct Scene {
 
 pub type SharedScene = Arc<Mutex<Scene>>;
 
+/// Where sources outside the pipeline (Spotify's web API) report to.
+static REPORTS: std::sync::OnceLock<mpsc::UnboundedSender<mv_core::SourceEvent>> = std::sync::OnceLock::new();
+
+/// Reports what a source outside the pipeline plays.
+pub fn report(event: mv_core::SourceEvent) {
+    if let Some(tx) = REPORTS.get() {
+        let _ = tx.send(event);
+    }
+}
+
 pub async fn run(opts: Options, scene: SharedScene, settings: SharedSettings) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     #[cfg(windows)]
@@ -65,6 +78,7 @@ pub async fn run(opts: Options, scene: SharedScene, settings: SharedSettings) {
             eprintln!("mdns discovery disabled: {e}");
         }
     }
+    let _ = REPORTS.set(tx.clone());
     drop(tx);
     tokio::spawn(crate::wled::run(Arc::clone(&scene), Arc::clone(&settings)));
 
@@ -81,6 +95,9 @@ pub async fn run(opts: Options, scene: SharedScene, settings: SharedSettings) {
     let mut videos = Videos::default();
 
     let mut audio = AudioInputs::default();
+
+    let (artist_tx, mut artist_rx) = mpsc::unbounded_channel::<(String, Result<Option<String>, ()>)>();
+    let mut radio_artists = RadioArtists::default();
 
     let mut registry = Registry::default();
     let mut tick = tokio::time::interval(TICK);
@@ -113,13 +130,22 @@ pub async fn run(opts: Options, scene: SharedScene, settings: SharedSettings) {
                 }
             }
             Some(found) = video_rx.recv() => videos.found(found),
+            Some((key, artist)) = artist_rx.recv() => radio_artists.found(key, artist),
             _ = tick.tick() => {
                 // Settings can change any time from the setup screen.
                 let mut settings = settings.lock().unwrap().clone();
                 // The Microsoft Store doesn't allow downloading the YouTube
                 // tool (code the Store hasn't checked), so its copy has no videos.
                 settings.youtube &= !crate::update::packaged();
-                let active = registry.active_where(|d| settings.allows(d));
+                // ESPDeck rádio zná u písniček jen název: interpreta doplníme
+                // sami, ať obal, texty i klipy fungují jako u jiných zdrojů.
+                let active = registry
+                    .active_where(|d| settings.allows(d))
+                    .map(|(id, np)| {
+                        let lookup = |key, title| spawn_identify(&enricher, &artist_tx, key, title);
+                        (id, radio_artists.fill(np, lookup))
+                    });
+                let active = active.as_ref().map(|(id, np)| (*id, np));
                 if settings.youtube && fetcher.is_none() {
                     fetcher = Some(Arc::new(VideoFetcher::from_env()));
                 }
@@ -128,10 +154,14 @@ pub async fn run(opts: Options, scene: SharedScene, settings: SharedSettings) {
                 if let Some((_, np)) = active {
                     art_plan.track(&track_key(&np.track));
                     art_plan.player = np.track.art_url.clone();
+                    art_plan.logo = np.radio.as_ref().and_then(|r| r.logo_url.clone());
                     art_plan.build(&enricher, &art_tx);
-                    lookups.request(np, &enricher, &enriched_tx);
-                    if let Some(fetcher) = youtube {
-                        videos.request(np, fetcher, &video_tx);
+                    // DJ, reklama, jingl a herní hudba z ESPDeck rádia: nic nehledat.
+                    if wants_lookups(np) {
+                        lookups.request(np, &enricher, &enriched_tx);
+                        if let Some(fetcher) = youtube {
+                            videos.request(np, fetcher, &video_tx);
+                        }
                     }
                 }
                 let capture = audio.for_source(settings.audio, active.map(|(id, _)| id));
@@ -234,6 +264,8 @@ struct ArtUrls {
     cover: Option<String>,
     photo: Option<String>,
     background: Option<String>,
+    /// Logo stanice ESPDeck rádia, malé u titulku.
+    logo: Option<String>,
 }
 
 impl ArtUrls {
@@ -243,6 +275,7 @@ impl ArtUrls {
             cover: url(ImageKind::Cover),
             photo: url(ImageKind::ArtistPhoto),
             background: url(ImageKind::Background),
+            logo: None,
         }
     }
 
@@ -253,6 +286,7 @@ impl ArtUrls {
             cover: shown.cover.clone().or(self.cover),
             photo: shown.photo.clone().or(self.photo),
             background: shown.background.clone().or(self.background),
+            logo: None,
         }
     }
 }
@@ -264,6 +298,8 @@ struct ArtPlan {
     /// The player's own cover. Shown at once, but it is often small, so a
     /// cover found by the lookups replaces it.
     player: Option<String>,
+    /// Logo stanice, když hraje ESPDeck rádio.
+    logo: Option<String>,
     found: ArtUrls,
     built: Option<ArtUrls>,
     /// Numbers the builds, so a slow early one can't replace a later one.
@@ -288,6 +324,7 @@ impl ArtPlan {
     fn build(&mut self, enricher: &Arc<Enricher>, tx: &mpsc::UnboundedSender<(u64, ArtFor)>) {
         let mut want = self.found.clone();
         want.cover = want.cover.or_else(|| self.player.clone());
+        want.logo = self.logo.clone();
         if want == ArtUrls::default() || self.built.as_ref() == Some(&want) {
             return;
         }
@@ -327,14 +364,93 @@ fn spawn_art(
                 }
             }
         };
-        let (cover, photo, background) =
-            tokio::join!(fetch(urls.cover), fetch(urls.photo), fetch(urls.background));
+        let (cover, photo, background, logo) = tokio::join!(
+            fetch(urls.cover),
+            fetch(urls.photo),
+            fetch(urls.background),
+            fetch(urls.logo)
+        );
         if let Ok(art) =
-            tokio::task::spawn_blocking(move || art::build(cover, photo, background)).await
+            tokio::task::spawn_blocking(move || art::build(cover, photo, background, logo)).await
         {
             let _ = tx.send((seq, (key, Arc::new(art))));
         }
     });
+}
+
+/// Interpreti písniček z ESPDeck GTA rádia, dohledaní podle přesného názvu.
+/// Jen v paměti; disková cache Deezeru má pro tohle hledání vlastní klíč.
+#[derive(Default)]
+struct RadioArtists {
+    /// Název (normalizovaný) -> interpret; `None` = nic přesně nesedí.
+    known: HashMap<String, Option<String>>,
+    pending: HashSet<String>,
+    /// Hledání, která selhala (offline), a kdy to zkusit znovu.
+    failed: HashMap<String, Instant>,
+}
+
+impl RadioArtists {
+    /// `np` s doplněným interpretem, pokud je to písnička z GTA rádia bez
+    /// interpreta; jinak beze změny. Herní hudba (Minecraft), DJ a reklamy se
+    /// nehledají nikdy. Neznámý název předá `lookup(klíč, název)`, ať ho
+    /// dohledá na pozadí a výsledek vrátí přes [`RadioArtists::found`].
+    fn fill(&mut self, np: &NowPlaying, lookup: impl FnOnce(String, String)) -> NowPlaying {
+        let mut np = np.clone();
+        if !np.radio.as_ref().is_some_and(|r| r.wants_lookups()) {
+            return np;
+        }
+        if np.track.artist.is_some() || np.track.title.trim().is_empty() {
+            return np;
+        }
+        let key = format!("v2|{}", matching::strict_title(&np.track.title));
+        if let Some(artist) = self.known.get(&key) {
+            np.track.artist = artist.clone();
+            return np;
+        }
+        if self.pending.contains(&key)
+            || self.failed.get(&key).is_some_and(|at| Instant::now() < *at)
+        {
+            return np;
+        }
+        self.pending.insert(key.clone());
+        lookup(key, np.track.title.clone());
+        np
+    }
+
+    fn found(&mut self, key: String, artist: Result<Option<String>, ()>) {
+        self.pending.remove(&key);
+        match artist {
+            Ok(artist) => {
+                self.failed.remove(&key);
+                self.known.insert(key, artist);
+            }
+            Err(()) => {
+                self.failed.insert(key, Instant::now() + IDENTIFY_RETRY);
+            }
+        }
+    }
+}
+
+/// Spustí hledání interpreta pro [`RadioArtists::fill`] na pozadí.
+fn spawn_identify(
+    enricher: &Arc<Enricher>,
+    tx: &mpsc::UnboundedSender<(String, Result<Option<String>, ()>)>,
+    key: String,
+    title: String,
+) {
+    let (enricher, tx) = (Arc::clone(enricher), tx.clone());
+    tokio::spawn(async move {
+        let found = enricher.identify(&title).await.map_err(|e| {
+            eprintln!("espdeck radio: interpret pro {title:?} nedohledán: {e}");
+        });
+        let _ = tx.send((key, found));
+    });
+}
+
+/// Hledat k písničce obal, texty a klipy? U DJ/reklam a herní hudby z
+/// ESPDeck rádia ne; u všeho ostatního ano.
+fn wants_lookups(np: &NowPlaying) -> bool {
+    np.radio.as_ref().is_none_or(|r| r.wants_lookups())
 }
 
 /// Tracks which song we want enriched, which one is in flight and the last result.
@@ -518,9 +634,85 @@ fn track_key(track: &Track) -> String {
         .as_deref()
         .map(matching::primary_artist)
         .unwrap_or_default();
+    // The album too: an album and a mixtape share a song's name, not its cover.
     format!(
-        "{}\u{1f}{}",
+        "{}\u{1f}{}\u{1f}{}",
         matching::norm(artist),
-        matching::norm(&track.title)
+        matching::norm(&track.title),
+        matching::norm(track.album.as_deref().unwrap_or_default())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mv_core::Radio;
+
+    fn radio_np(title: &str, station: &str, game_music: bool) -> NowPlaying {
+        NowPlaying {
+            track: Track {
+                title: title.into(),
+                artist: game_music.then(|| station.to_owned()),
+                album: None,
+                art_url: Some("http://esp:8080/logo/20.png".into()),
+            },
+            state: PlaybackState::Playing,
+            duration: None,
+            position: None,
+            position_at: SystemTime::now(),
+            device: None,
+            volume: None,
+            muted: false,
+            shuffle: None,
+            repeat: None,
+            radio: Some(Radio {
+                station: station.into(),
+                logo_url: None,
+                segment: None,
+                game_music,
+            }),
+        }
+    }
+
+    #[test]
+    fn game_music_is_never_looked_up() {
+        let mut artists = RadioArtists::default();
+        let np = radio_np("Far", "Minecraft", true);
+        let filled = artists.fill(&np, |_, _| panic!("herní hudba se nesmí hledat"));
+        assert_eq!(filled.track.artist.as_deref(), Some("Minecraft"));
+        assert!(!wants_lookups(&filled));
+        // Ani bez interpreta (kdyby ho ESP neposlalo).
+        let mut bare = np.clone();
+        bare.track.artist = None;
+        artists.fill(&bare, |_, _| panic!("herní hudba se nesmí hledat"));
+        assert!(artists.pending.is_empty());
+    }
+
+    #[test]
+    fn gta_without_exact_match_gets_no_artist() {
+        let mut artists = RadioArtists::default();
+        let np = radio_np("Far", "Non-Stop-Pop FM", false);
+        assert!(wants_lookups(&np));
+        let mut asked = None;
+        let filled = artists.fill(&np, |key, title| asked = Some((key, title)));
+        assert_eq!(filled.track.artist, None);
+        let (key, title) = asked.expect("GTA písnička se hledá");
+        assert_eq!(title, "Far");
+        // Deezer nic přesně stejného nenašel -> interpret zůstane prázdný.
+        artists.found(key, Ok(None));
+        let filled = artists.fill(&np, |_, _| panic!("výsledek už je v paměti"));
+        assert_eq!(filled.track.artist, None);
+        // Bez interpreta enrich nic nehledá (žádné cizí texty ani obal).
+        assert!(filled.track.artist.is_none());
+    }
+
+    #[test]
+    fn ordinary_sources_are_untouched() {
+        let mut np = radio_np("One More Time", "x", false);
+        np.radio = None;
+        let mut artists = RadioArtists::default();
+        let filled = artists.fill(&np, |_, _| panic!("jen rádio"));
+        assert_eq!(filled, np);
+        assert!(wants_lookups(&np));
+    }
 }

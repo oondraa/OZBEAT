@@ -11,6 +11,8 @@ const PHOTO_MAX: u32 = 512;
 /// The backdrop is shown heavily blurred, so a small image is plenty (and the
 /// blur is cheap at this size).
 const BACKDROP_MAX: u32 = 192;
+/// Logo stanice ESPDeck rádia se kreslí jen malé u titulku.
+const LOGO_MAX: u32 = 128;
 /// Deep blue/violet, used until we know the track's colors.
 pub const DEFAULT_PALETTE: [[f32; 3]; 3] =
     [[0.55, 0.35, 0.95], [0.18, 0.16, 0.35], [0.03, 0.03, 0.08]];
@@ -26,21 +28,32 @@ pub struct Art {
     pub cover: Option<Arc<Picture>>,
     pub photo: Option<Arc<Picture>>,
     pub backdrop: Option<Arc<Picture>>,
+    /// Logo stanice, když hraje ESPDeck rádio.
+    pub logo: Option<Arc<Picture>>,
     /// Vivid, mid, dark; sRGB 0..1.
     pub palette: [[f32; 3]; 3],
 }
 
-pub fn build(cover: Option<PathBuf>, photo: Option<PathBuf>, background: Option<PathBuf>) -> Art {
+pub fn build(
+    cover: Option<PathBuf>,
+    photo: Option<PathBuf>,
+    background: Option<PathBuf>,
+    logo: Option<PathBuf>,
+) -> Art {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    // Decoding a large JPEG is the slow part; do the three side by side.
-    let [cover, photo, background] = std::thread::scope(|s| {
-        [cover, photo, background]
+    // Decoding a large JPEG is the slow part; do them side by side.
+    let [cover, photo, background, logo] = std::thread::scope(|s| {
+        [cover, photo, background, logo]
             .map(|p| s.spawn(|| p.and_then(decode)))
             .map(|handle| handle.join().ok().flatten())
     });
 
-    // A real wide background beats a stretched square cover.
-    let backdrop = background.as_ref().or(cover.as_ref()).or(photo.as_ref());
+    // A real wide background beats a stretched square cover. A cover with
+    // transparency (a station logo standing in for one) makes a poor backdrop.
+    let backdrop = background
+        .as_ref()
+        .or(cover.as_ref().filter(|c| !has_transparency(c)))
+        .or(photo.as_ref());
     let palette_from = cover.as_ref().or(photo.as_ref()).or(background.as_ref());
     Art {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -48,7 +61,15 @@ pub fn build(cover: Option<PathBuf>, photo: Option<PathBuf>, background: Option<
         palette: palette_from.map_or(DEFAULT_PALETTE, palette),
         cover: cover.map(|img| Arc::new(fit(&img, COVER_MAX))),
         photo: photo.map(|img| Arc::new(fit(&img, PHOTO_MAX))),
+        logo: logo.map(|img| Arc::new(fit(&img, LOGO_MAX))),
     }
+}
+
+/// Partly see-through, like a logo on a transparent background.
+fn has_transparency(img: &RgbaImage) -> bool {
+    let small = imageops::thumbnail(img, 24, 24);
+    let clear = small.pixels().filter(|p| p[3] < 128).count();
+    clear * 10 > small.pixels().len()
 }
 
 fn decode(path: PathBuf) -> Option<RgbaImage> {
@@ -99,13 +120,16 @@ fn blurred(img: &RgbaImage) -> Picture {
 /// Picks a vivid accent, an average tone and a dark base from the image.
 fn palette(img: &RgbaImage) -> [[f32; 3]; 3] {
     let small = imageops::thumbnail(img, 24, 24);
+    // See-through pixels are no color at all (a logo's empty background).
     let pixels: Vec<[f32; 3]> = small
         .pixels()
+        .filter(|p| p[3] >= 128)
         .map(|p| [p[0], p[1], p[2]].map(|c| f32::from(c) / 255.0))
         .collect();
     if pixels.is_empty() {
         return DEFAULT_PALETTE;
     }
+    let see_through = pixels.len() < small.pixels().len() * 9 / 10;
 
     let vividness = |c: &[f32; 3]| {
         let max = c[0].max(c[1]).max(c[2]);
@@ -113,6 +137,11 @@ fn palette(img: &RgbaImage) -> [[f32; 3]; 3] {
         max - min // saturation × value
     };
     let luma = |c: &[f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+
+    // A plain white (or grey) logo has no colors of its own: keep the default ones.
+    if see_through && pixels.iter().all(|c| vividness(c) < 0.12) {
+        return DEFAULT_PALETTE;
+    }
 
     let mut by_vivid = pixels.clone();
     by_vivid.sort_by(|a, b| vividness(b).total_cmp(&vividness(a)));

@@ -16,8 +16,11 @@ use mv_core::{NowPlaying, PlaybackState, Repeat};
 use super::live;
 use super::typing::{self, Word};
 
+#[path = "screen/dance.rs"] // spelled out for the Android build, which includes this file by path
 mod dance;
+#[path = "screen/pocket.rs"]
 mod pocket;
+#[path = "screen/textures.rs"]
 mod textures;
 pub(super) use dance::draw_dance;
 pub(super) use pocket::draw_pocket;
@@ -268,26 +271,56 @@ pub(super) fn draw_neon(painter: &Painter, s: &Scene) {
 /// glass, with scanlines over everything. Every other block swaps to black
 /// type on a red screen ringed like the tube's moire.
 pub(super) fn draw_crt(painter: &Painter, s: &Scene) {
+    draw_crt_in(painter, s, Color32::from_rgb(208, 24, 36));
+}
+
+/// The red CRT in the color the WLED light is showing right now, exactly
+/// the one OZBEAT sends it.
+pub(super) fn draw_crt_led(painter: &Painter, s: &Scene) {
+    let [r, g, b] = full_brightness(s.palette[0]);
+    draw_crt_in(painter, s, Color32::from_rgb(r, g, b));
+}
+
+/// `c` at full brightness: how the WLED light gets the cover's colors.
+pub(crate) fn full_brightness(c: [f32; 3]) -> [u8; 3] {
+    let max = c[0].max(c[1]).max(c[2]).max(0.01);
+    c.map(|v| ((v / max).clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn draw_crt_in(painter: &Painter, s: &Scene, red: Color32) {
     let rect = s.rect;
     let scale = (rect.height() / 1080.0).max(0.5);
-    let red = Color32::from_rgb(208, 24, 36);
     let block = current_block(s.lyrics, s.position, 9, 4);
     let swapped = block.as_ref().is_some_and(|b| b.3 % 2 == 1);
     let (paper, ink) = if swapped { (red, Color32::from_rgb(14, 8, 10)) } else { (Color32::from_rgb(8, 6, 8), red) };
     painter.rect_filled(rect, 0.0, paper);
     let center = rect.center();
     if swapped {
+        // One mesh of thin rings: tessellating a hundred stroked ellipses
+        // took longer than the rest of the frame.
+        const SIDES: u32 = 160;
         let step = 9.0 * scale;
+        let half = scale;
         let far = rect.size().length() / 2.0;
+        let shade = Color32::from_black_alpha(40);
+        let mut rings = Mesh::default();
         let mut r = step;
         while r < far {
-            painter.add(Shape::ellipse_stroke(
-                center,
-                Vec2::new(r * 1.15, r),
-                Stroke::new(2.0 * scale, Color32::from_black_alpha(40)),
-            ));
+            let base = rings.vertices.len() as u32;
+            for k in 0..=SIDES {
+                let a = k as f32 / SIDES as f32 * TAU;
+                let d = Vec2::new(a.cos() * 1.15, a.sin());
+                rings.colored_vertex(center + d * (r - half), shade);
+                rings.colored_vertex(center + d * (r + half), shade);
+            }
+            for k in 0..SIDES {
+                let i = base + k * 2;
+                rings.add_triangle(i, i + 1, i + 2);
+                rings.add_triangle(i + 1, i + 3, i + 2);
+            }
             r += step;
         }
+        painter.add(rings);
     }
 
     if let Some((words, rows, current, _)) = block {

@@ -16,7 +16,7 @@ use crate::ui::BOLD;
 
 /// Each style with its icon (from the bundled Phosphor subset) and name.
 /// The ones moving with the song first, then those taking the whole screen.
-pub const STYLES: [(LyricsStyle, char, &str); 16] = [
+pub const STYLES: [(LyricsStyle, char, &str); 17] = [
     (LyricsStyle::Words, '\u{e16c}', "Po slovech"),
     (LyricsStyle::Drum, '\u{e9fa}', "Válec"),
     (LyricsStyle::Lens, '\u{e220}', "Čočka"),
@@ -28,6 +28,7 @@ pub const STYLES: [(LyricsStyle, char, &str); 16] = [
     (LyricsStyle::Neon, '\u{e1b4}', "Neon"),
     (LyricsStyle::Crt, '\u{e754}', "CRT"),
     (LyricsStyle::CrtColor, '\u{e6c8}', "CRT barvy"),
+    (LyricsStyle::CrtLed, '\u{e2dc}', "CRT LED"),
     (LyricsStyle::Dance, '\u{ed98}', "Siluety"),
     (LyricsStyle::Pocket, '\u{e2a6}', "MP3"),
     (LyricsStyle::Giant, '\u{e324}', "Obří"),
@@ -98,6 +99,7 @@ fn preview_bytes(style: LyricsStyle) -> &'static [u8] {
         LyricsStyle::Neon => still!("neon"),
         LyricsStyle::Crt => still!("crt"),
         LyricsStyle::CrtColor => still!("crtcolor"),
+        LyricsStyle::CrtLed => still!("crtled"),
         LyricsStyle::Dance => still!("dance"),
         LyricsStyle::Pocket => still!("pocket"),
         LyricsStyle::Giant => still!("giant"),

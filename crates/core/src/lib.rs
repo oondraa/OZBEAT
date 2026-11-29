@@ -51,6 +51,29 @@ pub struct NowPlaying {
     /// Shuffle and repeat, when the source tells them.
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
+    /// Hraje fiktivní rádio z ESPDecku (stanice z GTA apod.), ne obyčejný stream.
+    pub radio: Option<Radio>,
+}
+
+/// Fiktivní rádiová stanice z ESPDecku: co ukázat decentně vedle titulku.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Radio {
+    /// Název stanice ("Non-Stop-Pop FM").
+    pub station: String,
+    /// Logo stanice (PNG, bílé na průhledném), pokud ho ESP má.
+    pub logo_url: Option<String>,
+    /// Co hraje, když to není písnička ("DJ", "Reklama", ...); `None` = písnička.
+    pub segment: Option<String>,
+    /// Herní hudba (Minecraft): instrumentálky, nic se k nim nedohledává
+    /// (žádný interpret, obal, texty ani klipy odjinud).
+    pub game_music: bool,
+}
+
+impl Radio {
+    /// Má smysl k tomu hledat obal, texty a klipy? Ne u DJ/reklam a herní hudby.
+    pub fn wants_lookups(&self) -> bool {
+        self.segment.is_none() && !self.game_music
+    }
 }
 
 impl NowPlaying {
@@ -75,6 +98,10 @@ pub struct SourceId {
 }
 
 impl SourceId {
+    /// What a streaming service's web API reports (whatever device plays,
+    /// even far away): it counts only when no player in reach plays.
+    pub const WEB: &'static str = "spotify-web";
+
     pub fn new(kind: &'static str, instance: impl Into<String>) -> Self {
         Self {
             kind,
@@ -170,9 +197,10 @@ impl Registry {
         self.entries
             .iter()
             .filter(|(id, e)| allowed(&self.device(id, Some(&e.now_playing))))
-            .max_by_key(|(_, e)| {
+            .max_by_key(|(id, e)| {
                 (
                     e.now_playing.state == PlaybackState::Playing,
+                    id.kind != SourceId::WEB,
                     e.last_activity,
                 )
             })
@@ -210,9 +238,10 @@ impl Registry {
     pub fn active(&self) -> Option<(&SourceId, &NowPlaying)> {
         self.entries
             .iter()
-            .max_by_key(|(_, e)| {
+            .max_by_key(|(id, e)| {
                 (
                     e.now_playing.state == PlaybackState::Playing,
+                    id.kind != SourceId::WEB,
                     e.last_activity,
                 )
             })
@@ -250,6 +279,7 @@ mod tests {
             muted: false,
             shuffle: None,
             repeat: None,
+            radio: None,
         }
     }
 
